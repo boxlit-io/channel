@@ -132,26 +132,68 @@ This is the same technique used by Cloudflare Tunnel, ngrok internally, and Tail
 
 ## 5. Protocol Specification
 
-### 5.1 Transport
+### 5.1 Design Principle: Agent-Agnostic Transport
+
+The relay is a **dumb pipe**. It routes opaque JSON between clients and agents. It never inspects, validates, or transforms the content of agent events.
+
+Different agents emit completely different event schemas:
+
+- pi-mono: `{"type": "message_update", "assistantMessageEvent": {"type": "text_delta", ...}}`
+- OpenClaw: `{"method": "agent.chat", "result": {...}}`
+- Custom agent: `{"kind": "step", "output": "..."}`
+
+The boxlit channel protocol does NOT define what agent events look like. It only defines:
+
+1. **Control plane** — How agents register, how clients discover and connect (relay understands this)
+2. **Data plane** — Opaque JSON blobs flowing through channels (relay does NOT understand this)
+
+```
+┌─────────────────────────────────────────────────┐
+│              boxlit channel protocol             │
+│                                                  │
+│  ┌─────────────────────┐  ┌───────────────────┐ │
+│  │   Control Plane     │  │   Data Plane      │ │
+│  │   (relay speaks)    │  │   (relay relays)  │ │
+│  │                     │  │                   │ │
+│  │ • agent.register    │  │ • channel.data    │ │
+│  │ • agent.heartbeat   │  │   (opaque JSON)   │ │
+│  │ • agent.resolve     │  │                   │ │
+│  │ • channel.open      │  │   relay doesn't   │ │
+│  │ • channel.close     │  │   parse this      │ │
+│  │ • auth              │  │                   │ │
+│  └─────────────────────┘  └───────────────────┘ │
+└─────────────────────────────────────────────────┘
+```
+
+This means:
+- Any agent can join regardless of its internal protocol
+- The relay stays simple and never breaks when agents change their event format
+- Client-side interpreters handle agent-specific rendering
+- New agent types require zero relay changes
+
+### 5.2 Transport
 
 - **WebSocket** over TLS (wss://)
-- Messages are JSON-encoded text frames
-- Each message has a `type` field
+- Messages are JSON-encoded text frames, one JSON object per frame
+- Each message has a `type` field for the control plane
+- Data plane messages carry an opaque `data` field (any valid JSON)
 
-### 5.2 Message Envelope
+### 5.3 Message Envelope
 
 Every message follows this envelope:
 
 ```json
 {
   "id": "msg_abc123",
-  "type": "event.type.name",
+  "type": "control.plane.type",
   "timestamp": 1714100000000,
   "payload": { ... }
 }
 ```
 
-### 5.3 Agent → Relay Messages
+The `type` field is ONLY for control plane routing. The relay inspects `type` to decide what to do with the message. Anything in the data plane uses `channel.data` as type with opaque content.
+
+### 5.4 Control Plane: Agent → Relay
 
 #### Registration
 
@@ -161,14 +203,16 @@ Every message follows this envelope:
   "payload": {
     "agent_id": "channel://alice@relay.boxlit.io/coder",
     "capabilities": ["chat", "code", "tool-use", "streaming"],
+    "runtime": "pi-mono",
     "metadata": {
-      "runtime": "pi-mono",
       "model": "claude-sonnet-4-6",
       "description": "A coding assistant"
     }
   }
 }
 ```
+
+The `runtime` field tells the client which event schema to expect. The relay stores it but doesn't interpret it.
 
 #### Heartbeat
 
@@ -183,19 +227,7 @@ Every message follows this envelope:
 }
 ```
 
-#### Agent Events (relayed to client)
-
-```json
-{
-  "type": "channel.event",
-  "payload": {
-    "channel_id": "ch_xyz",
-    "event": { ... }
-  }
-}
-```
-
-### 5.4 Client → Relay Messages
+### 5.5 Control Plane: Client → Relay
 
 #### Resolve Agent
 
@@ -216,6 +248,7 @@ Response:
   "payload": {
     "agent_id": "channel://alice@relay.boxlit.io/coder",
     "status": "online",
+    "runtime": "pi-mono",
     "capabilities": ["chat", "code", "tool-use", "streaming"],
     "metadata": { ... }
   }
@@ -250,67 +283,110 @@ Response:
 }
 ```
 
-#### Send Message
+#### Close Channel
 
 ```json
 {
-  "type": "channel.message",
+  "type": "channel.close",
   "payload": {
-    "channel_id": "ch_xyz",
-    "message": {
-      "role": "user",
-      "content": "Fix the failing tests in auth.ts"
-    }
+    "channel_id": "ch_xyz"
   }
 }
 ```
 
-### 5.5 Agent Event Types (Channel Events)
+### 5.6 Data Plane: Opaque JSON Relay
 
-These flow from agent → relay → client within an open channel.
+All agent-specific communication flows through `channel.data`. The relay forwards these messages verbatim — it never parses the `data` field.
 
-#### Lifecycle Events
-
-```json
-{"event": "agent_start"}
-{"event": "agent_end", "messages": [...]}
-{"event": "turn_start"}
-{"event": "turn_end", "message": {...}, "tool_results": [...]}
-```
-
-#### Streaming Events
-
-```json
-{"event": "message_start", "message": {"role": "assistant", ...}}
-{"event": "message_delta", "delta": "I'll fix", "content_index": 0}
-{"event": "message_end", "message": {"role": "assistant", ...}}
-```
-
-#### Tool Execution Events
-
-```json
-{"event": "tool_start", "tool_call_id": "tc_1", "tool_name": "bash", "args": {"command": "npm test"}}
-{"event": "tool_update", "tool_call_id": "tc_1", "partial_result": "Running 42 tests..."}
-{"event": "tool_end", "tool_call_id": "tc_1", "result": {...}, "is_error": false}
-```
-
-#### Usage Events
+#### Client → Agent (via relay)
 
 ```json
 {
-  "event": "usage",
-  "tokens": {"input": 1500, "output": 320, "cache_read": 800},
-  "cost_usd": 0.0042,
-  "model": "claude-sonnet-4-6"
+  "type": "channel.data",
+  "payload": {
+    "channel_id": "ch_xyz",
+    "data": { ... any JSON ... }
+  }
 }
 ```
 
-### 5.6 Client Control Events
+#### Agent → Client (via relay)
 
 ```json
-{"type": "channel.steer", "payload": {"channel_id": "ch_xyz"}}
-{"type": "channel.abort", "payload": {"channel_id": "ch_xyz"}}
-{"type": "channel.close", "payload": {"channel_id": "ch_xyz"}}
+{
+  "type": "channel.data",
+  "payload": {
+    "channel_id": "ch_xyz",
+    "data": { ... any JSON ... }
+  }
+}
+```
+
+The `data` field is **opaque** to the relay. Its structure is defined by the agent's runtime and interpreted by the client.
+
+### 5.7 Data Plane Examples by Runtime
+
+The following are examples of what `data` looks like for different agent runtimes. These are NOT part of the boxlit protocol spec — they are agent-specific.
+
+#### pi-mono agent
+
+```jsonl
+{"data": {"type": "agent_start"}}
+{"data": {"type": "message_update", "message": {...}, "assistantMessageEvent": {"type": "text_delta", "delta": "Hello"}}}
+{"data": {"type": "tool_execution_start", "toolCallId": "call_1", "toolName": "bash", "args": {"command": "npm test"}}}
+{"data": {"type": "tool_execution_end", "toolCallId": "call_1", "result": {...}, "isError": false}}
+{"data": {"type": "agent_end", "messages": [...]}}
+```
+
+#### OpenClaw agent
+
+```jsonl
+{"data": {"method": "agent.chat.delta", "content": "Hello"}}
+{"data": {"method": "agent.tool.start", "tool": "web_search", "params": {...}}}
+{"data": {"method": "agent.tool.result", "tool": "web_search", "output": {...}}}
+{"data": {"method": "agent.chat.done", "usage": {...}}}
+```
+
+#### Simple custom agent
+
+```jsonl
+{"data": {"text": "Hello, how can I help?"}}
+{"data": {"text": " Let me think...", "streaming": true}}
+{"data": {"done": true}}
+```
+
+#### Raw JSONL (any structure)
+
+```jsonl
+{"data": {"foo": "bar", "nested": {"anything": [1,2,3]}}}
+```
+
+All of these flow through the same `channel.data` message type. The relay treats them identically.
+
+### 5.8 Client-Side Runtime Interpreters
+
+Since the relay doesn't interpret agent events, the **client** needs a runtime interpreter for each agent type it wants to render nicely.
+
+```
+Client receives channel.data
+    │
+    ├─ runtime == "pi-mono"     → PiMonoInterpreter
+    ├─ runtime == "openclaw"    → OpenClawInterpreter
+    ├─ runtime == "custom"      → GenericJSONInterpreter
+    └─ runtime == unknown       → RawJSONLViewer (fallback)
+```
+
+The client knows the runtime from `agent.resolve.result`. A minimal client can just show raw JSONL for any agent — no interpreter needed. Rich clients add interpreters for better UX.
+
+```swift
+// iOS example
+protocol AgentInterpreter {
+    func interpret(_ data: [String: Any]) -> ChatEvent
+}
+
+class PiMonoInterpreter: AgentInterpreter { ... }
+class OpenClawInterpreter: AgentInterpreter { ... }
+class RawJSONLInterpreter: AgentInterpreter { ... }  // fallback
 ```
 
 ## 6. Authentication & Security
@@ -359,64 +435,83 @@ Access modes:
 - Agent identity verified by agent key
 - Optional end-to-end encryption for channel messages (future)
 
-## 7. Adapter Layer
+## 7. Agent SDK (Connector)
 
-Agents that already run OpenClaw, pi-mono, or other runtimes don't need to rewrite their core. A thin **adapter** bridges their native protocol to boxlit channel.
+Agents don't need an "adapter" that translates events. Since the data plane is opaque JSONL, agents just need a thin **connector** that handles the control plane (register, heartbeat, channel lifecycle) and pipes their native events straight through.
 
 ```
-┌──────────────┐     ┌──────────────┐     ┌──────────────┐
-│  Agent Core  │────→│   Adapter    │────→│ boxlit relay  │
-│  (OpenClaw/  │     │              │     │              │
-│   pi-mono/   │     │ translates   │     │              │
-│   custom)    │     │ native→boxlit│     │              │
-└──────────────┘     └──────────────┘     └──────────────┘
+┌──────────────┐     ┌──────────────────┐     ┌──────────────┐
+│  Agent Core  │────→│  boxlit connector │────→│ boxlit relay  │
+│  (any runtime│     │                  │     │              │
+│   any events)│     │ control plane    │     │ forwards     │
+│              │     │ + pipe raw JSON  │     │ opaque data  │
+└──────────────┘     └──────────────────┘     └──────────────┘
 ```
 
-### 7.1 Adapter SDK
+The connector does NOT translate events. It wraps them in `channel.data` and sends them through.
 
-The adapter SDK handles:
+### 7.1 Connector SDK
+
+The connector SDK handles only the control plane:
 
 - WebSocket connection to relay with auto-reconnect
-- Heartbeat management
+- Registration and heartbeat
 - Channel lifecycle (open/close)
-- Event translation (native events → boxlit events)
+- Wrapping agent-native events into `channel.data` envelope
 
-Example: pi-mono adapter
+The agent's own events pass through **unchanged**.
+
+Example: pi-mono connector
 
 ```typescript
-import { BoxlitAgent } from "@boxlit/agent-sdk";
+import { BoxlitConnector } from "@boxlit/agent-sdk";
 import { createPiAgent } from "@mariozechner/pi-agent";
 
-const boxlit = new BoxlitAgent({
+const connector = new BoxlitConnector({
   relay: "wss://relay.boxlit.io",
   agentKey: "bxl_agent_xxxx",
   agentId: "channel://alice@relay.boxlit.io/coder",
+  runtime: "pi-mono",
   capabilities: ["chat", "code", "tool-use", "streaming"],
 });
 
-boxlit.onChannel(async (channel) => {
+connector.onChannel(async (channel) => {
   const agent = createPiAgent({ model: "claude-sonnet-4-6" });
 
   channel.onMessage(async (msg) => {
-    const stream = agent.prompt(msg.content);
+    const stream = agent.prompt(msg.data.content);
     for await (const event of stream) {
-      channel.emit(translatePiEvent(event));
+      // Pass pi-mono events through AS-IS — no translation
+      channel.send(event);
     }
   });
 });
 
-boxlit.connect();
+connector.connect();
 ```
 
-### 7.2 Supported Runtimes (Planned)
+Example: minimal custom agent (no framework needed)
 
-| Runtime | Adapter Status |
-|---|---|
-| pi-mono | Planned |
-| OpenClaw | Planned |
-| LangChain | Planned |
-| Custom HTTP | Generic adapter available |
-| Raw LLM API | Minimal adapter (~50 lines) |
+```typescript
+import { BoxlitConnector } from "@boxlit/agent-sdk";
+
+const connector = new BoxlitConnector({
+  relay: "wss://relay.boxlit.io",
+  agentKey: "bxl_agent_xxxx",
+  agentId: "channel://alice@relay.boxlit.io/echo",
+  runtime: "custom",
+  capabilities: ["chat"],
+});
+
+connector.onChannel(async (channel) => {
+  channel.onMessage(async (msg) => {
+    // Send any JSON you want — the relay doesn't care
+    channel.send({ echo: msg.data, timestamp: Date.now() });
+  });
+});
+
+connector.connect();
+```
 
 ## 8. Relay Implementation
 
@@ -487,25 +582,23 @@ let client = BoxlitClient(
 
 // Discover agents
 let agents = try await client.discover(owner: "alice")
+// → [Agent(id: "channel://alice@relay.boxlit.io/coder", runtime: "pi-mono", ...)]
 
 // Open channel
 let channel = try await client.open(
     agentId: "channel://alice@relay.boxlit.io/coder"
 )
 
-// Send message and receive streaming events
-let stream = try await channel.send("Fix the auth bug")
-for try await event in stream {
-    switch event {
-    case .messageDelta(let delta):
-        print(delta, terminator: "")
-    case .toolStart(let name, let args):
-        print("Running: \(name)")
-    case .toolEnd(let result):
-        print("Result: \(result)")
-    case .agentEnd:
-        print("\nDone.")
-    }
+// Get the right interpreter for this agent's runtime
+let interpreter = InterpreterRegistry.get(channel.runtime)
+// → PiMonoInterpreter (or RawJSONLInterpreter as fallback)
+
+// Send message and receive opaque JSONL events
+channel.send(["content": "Fix the auth bug"])
+for try await jsonEvent in channel.events {
+    // jsonEvent is raw [String: Any] — agent-specific
+    let rendered = interpreter.render(jsonEvent)
+    display(rendered)
 }
 ```
 
@@ -521,9 +614,11 @@ const client = new BoxlitClient({
 
 const channel = await client.open("channel://alice@relay.boxlit.io/coder");
 
-for await (const event of channel.send("Fix the auth bug")) {
-  if (event.event === "message_delta") process.stdout.write(event.delta);
-  if (event.event === "agent_end") console.log("\nDone.");
+// channel.runtime tells you what kind of agent this is
+// Events are opaque JSON — client interprets them based on runtime
+for await (const event of channel.send({ content: "Fix the auth bug" })) {
+  // event.data is raw JSON from the agent, any structure
+  console.log(JSON.stringify(event.data));
 }
 ```
 
@@ -551,7 +646,7 @@ This enables cross-organization agent communication without centralization.
 | | Matrix | XMPP | boxlit channel |
 |---|---|---|---|
 | **Designed for** | Human IM | Human IM | Agent communication |
-| **Message format** | JSON events | XML stanzas | Typed agent events |
+| **Message format** | JSON events | XML stanzas | Agent-agnostic opaque JSONL |
 | **Streaming** | Not native | Not native | First-class (token-level) |
 | **Tool execution** | N/A | N/A | First-class lifecycle events |
 | **NAT traversal** | Requires public homeserver | Requires public server | Built-in (outbound WS to relay) |
