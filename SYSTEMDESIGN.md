@@ -515,32 +515,47 @@ connector.connect();
 
 ## 8. Relay Implementation
 
-### 8.1 Tech Stack
+### 8.1 Why Rust
 
-- **Runtime**: Node.js / Bun
-- **WebSocket**: ws or Bun native WebSocket
-- **Storage**: SQLite (single-node) or PostgreSQL (multi-node)
-- **Cache**: In-memory (single-node) or Redis (multi-node)
+The relay is a long-lived, connection-dense service. Every agent and every client holds a persistent WebSocket. This is exactly where Go's GC causes problems — Discord proved this when they migrated their Read States service from Go to Rust, eliminating latency spikes and gaining 4x performance.
 
-### 8.2 Components
+The relay logic is simple (route opaque JSON), so Rust's slower dev speed is not a significant cost. The payoff — zero GC pauses, ~4KB memory per connection, single binary deployment — is worth it.
+
+### 8.2 Tech Stack
+
+- **Language**: Rust
+- **Async runtime**: tokio
+- **HTTP/WebSocket**: axum + tokio-tungstenite
+- **JSON**: serde + serde_json
+- **Concurrent state**: dashmap
+- **Storage**: SQLite via rusqlite (single-node) or PostgreSQL via sqlx (multi-node)
+- **Config**: toml + clap (CLI)
+
+### 8.3 Components
 
 ```
 relay/
+├── Cargo.toml
 ├── src/
-│   ├── server.ts           # WebSocket server entrypoint
+│   ├── main.rs              # Entrypoint, CLI, config loading
+│   ├── server.rs            # axum router, WebSocket upgrade
 │   ├── registry/
-│   │   ├── agent-store.ts  # Agent registration & lookup
-│   │   └── session-store.ts # Session persistence
+│   │   ├── mod.rs
+│   │   ├── agent_store.rs   # Agent registration & lookup
+│   │   └── session_store.rs # Session persistence
 │   ├── router/
-│   │   ├── channel.ts      # Channel lifecycle management
-│   │   └── message.ts      # Message routing agent↔client
+│   │   ├── mod.rs
+│   │   ├── channel.rs       # Channel lifecycle management
+│   │   └── message.rs       # Message routing agent↔client (opaque forwarding)
 │   ├── auth/
-│   │   ├── agent-auth.ts   # Agent key verification
-│   │   ├── client-auth.ts  # Client token verification
-│   │   └── access.ts       # Channel authorization
+│   │   ├── mod.rs
+│   │   ├── agent_auth.rs    # Agent key verification
+│   │   ├── client_auth.rs   # Client token verification
+│   │   └── access.rs        # Channel authorization
 │   └── health/
-│       ├── heartbeat.ts    # Agent liveness tracking
-│       └── metrics.ts      # Relay metrics & monitoring
+│       ├── mod.rs
+│       ├── heartbeat.rs     # Agent liveness tracking
+│       └── metrics.rs       # Relay metrics & monitoring
 ```
 
 ### 8.3 Scaling
@@ -659,29 +674,84 @@ This enables cross-organization agent communication without centralization.
 
 ### M1: Protocol Spec + Relay MVP
 
-- [ ] Finalize protocol spec (message types, envelope format)
-- [ ] Implement relay server (WebSocket, registry, router)
-- [ ] Implement agent SDK (TypeScript)
+- [ ] Finalize protocol spec as JSON Schema (language-neutral)
+- [ ] Implement relay server in Rust (axum + tokio + tungstenite)
+- [ ] Implement agent connector SDK (TypeScript)
 - [ ] Implement client SDK (TypeScript)
 - [ ] End-to-end demo: agent ↔ relay ↔ CLI client
 
 ### M2: iOS Client
 
-- [ ] Swift client SDK
-- [ ] SwiftUI chat interface with streaming
+- [ ] Swift client SDK (BoxlitClient via SPM)
+- [ ] SwiftUI chat interface with streaming JSONL
 - [ ] Agent discovery / browse
+- [ ] Runtime interpreter system (pi-mono, OpenClaw, raw JSONL fallback)
 - [ ] Multi-agent support
 - [ ] Session history
 
-### M3: Adapters
+### M3: Connectors
 
-- [ ] pi-mono adapter
-- [ ] OpenClaw adapter
-- [ ] Generic HTTP adapter
-- [ ] Adapter development guide
+- [ ] pi-mono connector (TypeScript)
+- [ ] OpenClaw connector (TypeScript)
+- [ ] Generic HTTP connector
+- [ ] Connector development guide
 
 ### M4: Federation
 
 - [ ] Relay-to-relay discovery
 - [ ] Cross-relay channel routing
 - [ ] DNS .well-known support
+
+## 13. Project Structure
+
+```
+boxlit-io/channel/
+│
+├── protocol/                    # Language-neutral protocol definition
+│   └── schemas/                 # JSON Schema files for control plane messages
+│       ├── agent.register.json
+│       ├── agent.resolve.json
+│       ├── channel.open.json
+│       ├── channel.data.json    # Opaque — schema just says "any JSON"
+│       └── ...
+│
+├── relay/                       # Rust — the relay server
+│   ├── Cargo.toml
+│   └── src/
+│       ├── main.rs
+│       ├── server.rs
+│       ├── registry/
+│       ├── router/
+│       ├── auth/
+│       └── health/
+│
+├── sdk/
+│   ├── agent-sdk/               # TypeScript — agent connector
+│   │   ├── package.json
+│   │   └── src/
+│   │       ├── connector.ts     # WebSocket + control plane
+│   │       ├── channel.ts       # Channel handle (send/receive opaque JSON)
+│   │       └── index.ts
+│   │
+│   ├── client-sdk-ts/           # TypeScript — client SDK
+│   │   ├── package.json
+│   │   └── src/
+│   │       ├── client.ts        # Connect, resolve, open channel
+│   │       ├── channel.ts       # Channel handle (send/receive opaque JSON)
+│   │       └── index.ts
+│   │
+│   └── client-sdk-swift/        # Swift — iOS client SDK (SPM)
+│       ├── Package.swift
+│       └── Sources/
+│           └── BoxlitClient/
+│               ├── BoxlitClient.swift
+│               ├── Channel.swift
+│               └── Interpreter.swift  # Runtime interpreter protocol
+│
+├── interpreters/                # Client-side runtime interpreters
+│   ├── pi-mono/                 # Renders pi-mono events
+│   ├── openclaw/                # Renders OpenClaw events
+│   └── raw-jsonl/               # Fallback: show raw JSON
+│
+└── SYSTEMDESIGN.md
+```
